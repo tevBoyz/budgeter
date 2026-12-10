@@ -1,76 +1,86 @@
+// Storage for the API routes. With DATABASE_URL set, data lives in Postgres (see lib/db.ts);
+// without it, in a JSON file (data/db.json, or $DATA_DIR/db.json) — handy for local use.
 import { promises as fs } from "fs";
 import path from "path";
+import { getDb } from "./db";
+import { DEFAULTS, cleanSettings, cleanTx, type Db, type Settings, type Tx } from "./types";
 
-export type Tx = {
-  id: string;
-  t: "in" | "out";
-  amt: number;
-  cat: string;
-  note: string;
-  d: string; // YYYY-MM-DD
-  at: number; // created, ms
+export type { Db, Settings, Tx } from "./types";
+export { DEFAULTS, cleanSettings, cleanTx } from "./types";
+
+const URL = process.env.DATABASE_URL;
+
+/* ---------- Postgres ---------- */
+
+// App traffic uses the pooled DATABASE_URL. Tables are created by `npm run db:sync`
+// (over the direct DATABASE_URL_UNPOOLED), not at runtime.
+async function models() {
+  return getDb(URL!);
+}
+
+const fromRow = (r: any) =>
+  cleanTx({ id: r.id, t: r.type, amt: r.amount, cat: r.category, note: r.note, d: r.date, at: r.enteredAt });
+const toRow = (t: Tx) => ({ id: t.id, type: t.t, amount: t.amt, category: t.cat, note: t.note, date: t.d, enteredAt: t.at });
+
+const sql = {
+  async read(): Promise<Db> {
+    const { Transaction, Setting } = await models();
+    const [rows, s] = await Promise.all([
+      Transaction.findAll({ raw: true, order: [["date", "ASC"], ["enteredAt", "ASC"]] }),
+      Setting.findByPk(1, { raw: true }) as Promise<any>,
+    ]);
+    return {
+      tx: rows.map(fromRow).filter(Boolean) as Tx[],
+      settings: s ? cleanSettings({ cur: s.currency, budget: s.monthlyLimit, open: s.openingBalance, openDate: s.openingDate }) : { ...DEFAULTS },
+    };
+  },
+  async putTx(t: Tx) { const { Transaction } = await models(); await Transaction.upsert(toRow(t)); },
+  async deleteTx(id: string) { const { Transaction } = await models(); await Transaction.destroy({ where: { id } }); },
+  async putSettings(s: Settings) {
+    const { Setting } = await models();
+    await Setting.upsert({ id: 1, currency: s.cur, monthlyLimit: s.budget, openingBalance: s.open, openingDate: s.openDate || null });
+  },
 };
-// open: money on hand at the start of openDate (or before the first entry when openDate is empty)
-export type Settings = { cur: string; budget: number; open: number; openDate: string };
-export type Db = { tx: Tx[]; settings: Settings };
 
-export const DEFAULTS: Settings = { cur: "USD", budget: 0, open: 0, openDate: "" };
+/* ---------- JSON file ---------- */
 
-// On Render, set DATA_DIR to the persistent disk's mount path (e.g. /var/data).
 const DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
 const FILE = path.join(DIR, "db.json");
 
-export function cleanTx(v: any): Tx | null {
-  if (!v || typeof v !== "object") return null;
-  const amt = Math.round((Number(v.amt) || 0) * 100) / 100;
-  const d = String(v.d || "");
-  const id = String(v.id || "").slice(0, 40);
-  if (!id || !(amt > 0) || !/^\d{4}-\d\d-\d\d$/.test(d)) return null;
-  return {
-    id,
-    t: v.t === "in" ? "in" : "out",
-    amt,
-    cat: String(v.cat || "Other").trim().slice(0, 40) || "Other",
-    note: String(v.note || "").trim().slice(0, 120),
-    d,
-    at: Number(v.at) || Date.now(),
-  };
-}
-
-export function cleanSettings(v: any): Settings {
-  return {
-    cur: /^[A-Z]{3}$/.test(String(v?.cur)) ? String(v.cur) : DEFAULTS.cur,
-    budget: Math.max(0, Number(v?.budget) || 0),
-    open: Math.round((Number(v?.open) || 0) * 100) / 100,
-    openDate: /^\d{4}-\d\d-\d\d$/.test(String(v?.openDate)) ? String(v.openDate) : "",
-  };
-}
-
-export async function read(): Promise<Db> {
+async function fileRead(): Promise<Db> {
   try {
     const j = JSON.parse(await fs.readFile(FILE, "utf8"));
-    return {
-      tx: (Array.isArray(j.tx) ? j.tx : []).map(cleanTx).filter(Boolean) as Tx[],
-      settings: cleanSettings(j.settings),
-    };
+    return { tx: (Array.isArray(j.tx) ? j.tx : []).map(cleanTx).filter(Boolean) as Tx[], settings: cleanSettings(j.settings) };
   } catch (e: any) {
     if (e.code === "ENOENT") return { tx: [], settings: { ...DEFAULTS } };
     throw e;
   }
 }
-
 // Writes go one at a time, and through a temp file so a crash never leaves half a file.
 const g = globalThis as unknown as { __budgetChain?: Promise<unknown> };
-export function update(fn: (db: Db) => void): Promise<Db> {
+function fileUpdate(fn: (db: Db) => void): Promise<void> {
   const run = (g.__budgetChain || Promise.resolve()).then(async () => {
-    const db = await read();
+    const db = await fileRead();
     fn(db);
     await fs.mkdir(DIR, { recursive: true });
-    const tmp = FILE + ".tmp";
-    await fs.writeFile(tmp, JSON.stringify(db, null, 1));
-    await fs.rename(tmp, FILE);
-    return db;
+    await fs.writeFile(FILE + ".tmp", JSON.stringify(db, null, 1));
+    await fs.rename(FILE + ".tmp", FILE);
   });
   g.__budgetChain = run.catch(() => {});
   return run;
 }
+const file = {
+  read: fileRead,
+  putTx: (t: Tx) => fileUpdate((db) => { const i = db.tx.findIndex((x) => x.id === t.id); if (i >= 0) db.tx[i] = t; else db.tx.push(t); }),
+  deleteTx: (id: string) => fileUpdate((db) => { db.tx = db.tx.filter((x) => x.id !== id); }),
+  putSettings: (s: Settings) => fileUpdate((db) => { db.settings = s; }),
+};
+
+/* ---------- public API: every write returns the fresh data ---------- */
+
+const backend = URL ? sql : file;
+export const storageKind = URL ? "postgres" : "file";
+export const read = () => backend.read();
+export async function putTx(t: Tx) { await backend.putTx(t); return backend.read(); }
+export async function deleteTx(id: string) { await backend.deleteTx(id); return backend.read(); }
+export async function putSettings(s: Settings) { await backend.putSettings(s); return backend.read(); }

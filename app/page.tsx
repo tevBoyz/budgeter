@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Settings, Tx } from "@/lib/store";
+import type { Settings, Tx } from "@/lib/types";
 
 type View = "week" | "month" | "year";
 type Panel = null | "menu" | "months" | "cats" | "entries" | "settings";

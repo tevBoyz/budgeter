@@ -5,15 +5,23 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "db:sync": "node --env-file-if-exists=.env.local scripts/db-sync.mts",
+    "db:import": "node --env-file-if-exists=.env.local scripts/db-import.mts"
   },
   "dependencies": {
+    "@neon/config": "^1.14.18",
+    "@neon/env": "^2.1.21",
     "next": "^16.5.1",
+    "pg": "^8.23.1",
+    "pg-hstore": "^2.3.4",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "sequelize": "^6.37.8"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.3.3",
     "typescript": "^7.0.2"
   }
